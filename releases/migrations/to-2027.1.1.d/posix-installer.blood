@@ -1,0 +1,8 @@
+// - Local toolchain installation requires a nonempty compiler and sysroot
+//   and honors the requested source repository. Replacing a version requires
+//   filesystem support for atomic exchange.
+Migration {
+    schema_version: 1
+    to: "2027.1.1"
+    rules: []
+}

@@ -200,6 +200,19 @@ priv fn tc_remove_bundled_entry(path: str) -> Result<(), str> needs { std.os.Lib
     Result.Ok(())
 }
 
+// Discard bundled metadata even when a standalone install omits the repository.
+priv fn tc_stage_metadata(path: str, value: str) -> Result<(), str> needs { std.os.Libc } {
+    tc_remove_bundled_entry(path)?
+    if value == "" { return .Ok(()) }
+    // Keep mode 0600. The whole stage is published by rename, without a durability barrier.
+    try {
+        std.os.replace_file(path, std.bytes.of_str("$value\n"), .RenameOnly)?
+    } catch {
+        std.os.Errno { code } => return .Err("failed to write '$path': errno $code")
+    }
+    .Ok(())
+}
+
 /// Common security flags for every toolchain `curl` invocation. `"-q"` MUST stay first so
 /// `curl` ignores user `.curlrc` / `CURL_HOME/.curlrc` files.
 priv fn tc_curl_base_args(allow_http: bool) -> Vec<str> {
@@ -1019,7 +1032,8 @@ priv fn tc_acquire_lock_at(
     try {
         let stage = blood.host.StageDir.from_pinned(move dup, "")?
         defer blood.host.StageDir.close(move stage)
-        .Ok(stage.lock(name, blood.host.Lock.Options {})?)
+        // A replacement may already hold the version lock. Reject aliases before flock.
+        .Ok(stage.lock(name, blood.host.Lock.Options { tighten_mode: true })?)
     } catch {
         blood.host.FsError { kind, .. } => .Err(match kind {
             .NotRegular => "lock '$display_path' is not a regular file"
@@ -1691,19 +1705,26 @@ priv fn tc_read_small_file_nofollow(path: str, max_bytes: u64) -> Result<str, st
     }
 }
 
-/// Distinguish an absent archive SHA-256 receipt from a mismatched or unreadable one.
+/// Classify the archive receipt and, when requested, its repository.
 priv enum TcShaReceipt {
     Match,
     Missing,
     Mismatch,
+    WrongSource,
 }
 
 /// Classify `tc_root/toolchains/v<ver>/.archive-sha256` against `want_hex` by pinning the root
 /// and walking `toolchains` -> `v<ver>` through no-follow directory descriptors before reading
 /// the receipt descriptor-relative: `.Missing` only when the receipt is absent, `.Match` when
 /// its trimmed content equals `want_hex`, and `.Mismatch` for differing content, symlinked
-/// ancestors or receipt, or any other unreadable file.
-priv fn tc_install_check_sha256(tc_root: str, ver: str, want_hex: str) -> TcShaReceipt needs { std.os.Libc } {
+/// ancestors or receipt, or any other unreadable file. A requested repository
+/// must match first or the result is `.WrongSource`.
+priv fn tc_install_check_sha256(
+    tc_root: str,
+    ver: str,
+    want_hex: str,
+    repo: Option<str> = .None,
+) -> TcShaReceipt needs { std.os.Libc } {
     let Result.Ok(clean) = tc_normalize_root_path(tc_root) else { return TcShaReceipt.Mismatch }
     if clean == "" { return TcShaReceipt.Mismatch }
     let ver_name = "v$ver"
@@ -1738,7 +1759,16 @@ priv fn tc_install_check_sha256(tc_root: str, ver: str, want_hex: str) -> TcShaR
         Result.Err(_) => return TcShaReceipt.Mismatch
     }
     defer std.os.DirFd.close_quiet(move ver_fd)
-    match tc_read_small_file_at_nofollow_res(ver_fd.borrow_dir(), TC_ARCHIVE_SHA_FILE, 256u64) {
+    tc_receipt_at(ver_fd.borrow_dir(), want_hex, repo)
+}
+
+priv fn tc_receipt_at(dir: std.os.BorrowedDirFd, want_hex: str, repo: Option<str>) -> TcShaReceipt needs { std.os.Libc } {
+    // Both files must belong to the same publication, even without activation.
+    if repo is .Some(want) {
+        let source = tc_read_small_file_at_nofollow_res(dir, TC_SOURCE_REPO_FILE, 4096u64)
+        if !(source is .Ok(.Some(text)) && text.trim() == want) { return .WrongSource }
+    }
+    match tc_read_small_file_at_nofollow_res(dir, TC_ARCHIVE_SHA_FILE, 256u64) {
         Result.Ok(Option.Some(text)) => if text.trim() == want_hex { TcShaReceipt.Match } else { TcShaReceipt.Mismatch }
         Result.Ok(Option.None) => TcShaReceipt.Missing
         Result.Err(_) => TcShaReceipt.Mismatch
@@ -1751,6 +1781,7 @@ priv fn tc_install_receipt_ok(clean: str, ver: str, want_hex: str, receipt: TcSh
     let version_dir = tc_version_dir_for(host_path_style(), clean, ver)
     match receipt {
         TcShaReceipt.Match => Result.Ok(())
+        TcShaReceipt.WrongSource => .Err("different-source toolchain $ver")
         TcShaReceipt.Missing => Result.Err("existing toolchain v$ver at '$version_dir' is missing archive receipt $TC_ARCHIVE_SHA_FILE and does not match verified SHA-256 $want_hex (remove it and retry)")
         TcShaReceipt.Mismatch => Result.Err("existing toolchain v$ver at '$version_dir' does not match verified SHA-256 $want_hex (remove it and retry)")
     }
@@ -1852,8 +1883,18 @@ priv fn tc_stage_verified_archive(
     Result.Ok(())
 }
 
+// Check the source both before staging and under the publication lock.
+priv fn tc_reuse_local(root: str, ver: str, repo: str) -> Result<bool, str> needs { std.os.Libc } {
+    let style = host_path_style()
+    if !tc_install_complete_checked_for(std.os.target(), style, root, ver)? { return .Ok(false) }
+    if repo == "" { return .Ok(true) }
+    let path = join_root_rel(tc_version_dir_for(style, root, ver), TC_SOURCE_REPO_FILE)
+    let .Some(source) = tc_read_small_file_nofollow_opt(path, 4096u64)? else { return .Ok(false) }
+    .Ok(source.trim() == repo)
+}
+
 /// Extract and atomically install an already-downloaded archive into `<tc_root>/toolchains/v<ver>`.
-/// Verifies `SHA256SUMS.txt` strictly before extracting any bytes. Idempotent when already installed.
+/// Verifies `SHA256SUMS.txt` before extracting. Reuses complete installs from the requested source.
 /// `source_repo` is a validated `owner/repo` slug written to `.source-repo`, or `""` when
 /// installing a standalone archive with no repository provenance (no `.source-repo` is written).
 pub fn toolchain_install_from_local(
@@ -1877,9 +1918,8 @@ pub fn toolchain_install_from_local(
     tc_check_root_not_symlink(clean)?
     let style = host_path_style()
     let tc_dir = tc_toolchains_dir_for(style, clean)
-    let target_dir = tc_version_dir_for(style, clean, ver)
     let bin_path = toolchain_bin_path(clean, ver)
-    if tc_install_complete(clean, ver) {
+    if tc_reuse_local(clean, ver, source_repo)? {
         return Result.Ok(bin_path)
     }
     if platform.starts_with("windows-") {
@@ -1935,11 +1975,29 @@ pub fn toolchain_install_from_local(
         staged_tar
     }
 
-    // Inspect member paths (names) and entry types (rejecting symlinks/hard links) before extracting.
+    tc_publish_archive(clean, ver, source_repo, TcVerifiedTar { archive_name, expected, tar_archive, tar_z })
+}
+
+priv struct TcVerifiedTar {
+    priv archive_name: str
+    priv expected: str
+    priv tar_archive: str
+    priv tar_z: str = ""
+}
+
+// Both entry points inspect the exact tar they extract and publish under the same lock.
+priv fn tc_publish_archive(
+    clean: str, ver: str, source_repo: str, tar: TcVerifiedTar,
+) -> Result<str, str> needs { std.os.Libc } {
+    let TcVerifiedTar { archive_name, expected, tar_archive, tar_z } = tar
+    let style = host_path_style()
+    let tc_dir = tc_toolchains_dir_for(style, clean)
+    let target_dir = tc_version_dir_for(style, clean, ver)
+    let bin_path = toolchain_bin_path(clean, ver)
     let list_out = provide { std.sys.SystemProcess } {
         let cmd = std.sys.command("tar")
         std.sys.arg(mut cmd, "-t${tar_z}f")
-        std.sys.arg(mut cmd, tar_archive.clone())
+        std.sys.arg(mut cmd, tar_archive)
         try {
             let out = std.sys.Process.run_status(cmd)?
             if exit_code(out.status) != 0u32 { return Result.Err("failed to inspect '$archive_name'") }
@@ -1958,7 +2016,7 @@ pub fn toolchain_install_from_local(
     let verb_out = provide { std.sys.SystemProcess } {
         let cmd = std.sys.command("tar")
         std.sys.arg(mut cmd, "-tv${tar_z}f")
-        std.sys.arg(mut cmd, tar_archive.clone())
+        std.sys.arg(mut cmd, tar_archive)
         try {
             let out = std.sys.Process.run_status(cmd)?
             if exit_code(out.status) != 0u32 { return Result.Err("failed to inspect '$archive_name' entry types") }
@@ -1981,22 +2039,22 @@ pub fn toolchain_install_from_local(
     } catch {
         std.os.Errno { code } => return Result.Err("failed to create staging dir in '$tc_dir': errno $code")
     }
-    let committed = false
+    let stage_moved = false
     defer {
-        if !committed { tc_rm_tree_best_effort(stage.clone()) }
+        if !stage_moved { tc_rm_tree_best_effort(stage) }
     }
-    tc_require_real_dir(stage.clone(), "staging directory")?
+    tc_require_real_dir(stage, "staging directory")?
 
     let extract_argv: Vec<str> = ["tar", "-x${tar_z}f", tar_archive.clone(), "-C", stage.clone()]
     if !tc_run_ok(extract_argv) {
         return Result.Err("failed to extract '$archive_name'")
     }
     let stage_blood = join_root_rel(stage, "blood")
-    if !tc_is_regular_file_nofollow(stage_blood) {
-        return Result.Err("'$archive_name' did not unpack a regular blood executable")
+    if !tc_is_nonempty_file_nofollow(stage_blood)? {
+        return Result.Err("'$archive_name' did not unpack a nonempty regular blood executable")
     }
     let stage_sysroot = join_root_rel(join_root_rel(stage, "std-store"), "sysroot.k2")
-    if !tc_is_regular_file_nofollow(stage_sysroot) {
+    if !tc_is_nonempty_file_nofollow(stage_sysroot)? {
         return Result.Err("'$archive_name' did not unpack std-store/sysroot.k2")
     }
     if !(std.os.target() is .Windows) {
@@ -2013,27 +2071,10 @@ pub fn toolchain_install_from_local(
             return Result.Err("failed to set mode 0755 on staging directory '$stage'")
         }
     }
-    // Never publish receipt or provenance entries bundled by the archive: strip any existing
-    // entry before writing fresh validated content. `.archive-sha256` is always written;
-    // standalone installs omit only `.source-repo`.
-    let receipt_path = join_root_rel(stage, TC_ARCHIVE_SHA_FILE)
-    tc_remove_bundled_entry(receipt_path)?
-    try {
-        provide { std.sys.SystemFs } { std.sys.Fs.write(receipt_path, std.bytes.of_str("$expected\n"))? }
-    } catch {
-        std.sys.IoError { kind, .. } => return Result.Err("failed to write '$receipt_path': $kind")
-    }
-    let repo_path = join_root_rel(stage, TC_SOURCE_REPO_FILE)
-    tc_remove_bundled_entry(repo_path)?
-    if source_repo != "" {
-        try {
-            provide { std.sys.SystemFs } { std.sys.Fs.write(repo_path, std.bytes.of_str("$source_repo\n"))? }
-        } catch {
-            std.sys.IoError { kind, .. } => return Result.Err("failed to write '$repo_path': $kind")
-        }
-    }
+    tc_stage_metadata(join_root_rel(stage, TC_ARCHIVE_SHA_FILE), expected)?
+    tc_stage_metadata(join_root_rel(stage, TC_SOURCE_REPO_FILE), source_repo)?
 
-    // Serialize recheck, partial-dir cleanup, and atomic rename per version.
+    // Serialize publication per version. Only replacements also need the default lock.
     let lock_path = join_root_rel(tc_dir, ".install-$ver.lock")
     let lock_fd = match acquire_lock_file(lock_path) {
         Result.Ok(fd) => fd
@@ -2042,24 +2083,27 @@ pub fn toolchain_install_from_local(
     defer provide { std.sys.SystemFs } { std.sys.close_quiet(move lock_fd) }
 
     tc_check_root_not_symlink(clean)?
-    if tc_install_complete(clean, ver) {
+    if tc_reuse_local(clean, ver, source_repo)? {
         return Result.Ok(bin_path)
     }
-    if tc_lstat_opt(target_dir) is Option.Some(st) {
-        if st.kind is std.sys.FileKind.Symlink {
-            let unlink_res = try { provide { std.sys.SystemFs } { std.sys.Fs.remove(target_dir)? } }
-            if unlink_res is Result.Err(std.sys.IoError { kind, .. }) && !(kind is std.sys.IoKind.NotFound) {
-                return Result.Err("failed to remove symlinked toolchain directory '$target_dir': $kind")
-            }
-        } else {
-            tc_rm_tree_best_effort(target_dir)
+    if tc_lstat_checked(target_dir)? is .Some(_) {
+        let root_fd = tc_open_existing_root_fd(clean, ver)?
+        defer std.os.DirFd.close_quiet(move root_fd)
+        let lock = tc_default_lock(root_fd.borrow_dir(), clean)?
+        defer provide { std.sys.SystemFs } { blood.host.Lock.release(move lock) }
+        // The displaced entry stays at stage for deferred cleanup after unlocking.
+        try {
+            provide { std.sys.SystemFs } { std.sys.Fs.exchange(stage, target_dir)? }
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("failed to exchange toolchain at '$target_dir': $kind")
         }
-    }
-    try {
-        provide { std.sys.SystemFs } { std.sys.Fs.rename(stage.clone(), target_dir)? }
-        committed = true
-    } catch {
-        std.sys.IoError { kind, .. } => return Result.Err("failed to move toolchain into '$target_dir': $kind")
+    } else {
+        try {
+            provide { std.sys.SystemFs } { std.sys.Fs.rename(stage, target_dir)? }
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("failed to move toolchain into '$target_dir': $kind")
+        }
+        stage_moved = true
     }
     Result.Ok(bin_path)
 }
@@ -2284,11 +2328,19 @@ pub fn toolchain_set_default(tc_root: str, ver: str) -> Result<(), str> needs { 
     toolchain_set_default_with(tc_root, ver, std.os.target())
 }
 
+priv fn tc_default_lock(root: std.os.BorrowedDirFd, clean: str) -> Result<blood.host.Lock, str> needs { std.os.Libc } {
+    provide { std.sys.SystemFs } {
+        tc_acquire_lock_at(root, ".default.lock", join_root_rel(clean, ".default.lock"))
+    }
+}
+
 /// Set the default toolchain using an explicit host platform for the preflight check.
 priv fn toolchain_set_default_with(
     tc_root: str,
     ver: str,
     os: std.os.Os,
+    expected: str = "",
+    repo: Option<str> = .None,
 ) -> Result<(), str> needs { std.os.Libc } {
     if !pkg_toolchain_version_ok(ver) {
         return .Err("invalid toolchain version '$ver': expected X.Y.Z (no leading 'v')")
@@ -2314,10 +2366,7 @@ priv fn toolchain_set_default_with(
     let root_fd = tc_open_existing_root_fd(clean, ver)?
     defer std.os.DirFd.close_quiet(move root_fd)
     // Serialize concurrent default switches so shims and `default` never interleave.
-    let lock_display = join_root_rel(clean, ".default.lock")
-    let lock = provide { std.sys.SystemFs } {
-        tc_acquire_lock_at(root_fd.borrow_dir(), ".default.lock", lock_display)
-    }?
+    let lock = tc_default_lock(root_fd.borrow_dir(), clean)?
     defer provide { std.sys.SystemFs } { blood.host.Lock.release(move lock) }
     // Inspect the installed version through the pinned root descriptor.
     let toolchains_dir = tc_toolchains_dir_for(style, clean)
@@ -2355,6 +2404,10 @@ priv fn toolchain_set_default_with(
         Result.Err(_) => return Result.Err("toolchain $ver is not installed; run `blood toolchain install $ver`")
     }
     defer std.os.DirFd.close_quiet(move ver_fd)
+    // Check the version that won publication while replacements are excluded.
+    if expected != "" {
+        tc_install_receipt_ok(clean, ver, expected, tc_receipt_at(ver_fd.borrow_dir(), expected, repo))?
+    }
     let version_dir = tc_version_dir_for(style, clean, ver)
     let blood_rel = join_root_rel(version_dir, "blood")
     let blood_entry = tc_fstatat_entry(ver_fd.borrow_dir(), "blood", blood_rel)?
@@ -2493,15 +2546,23 @@ priv fn toolchain_set_default_with(
     } else {
         Option.None
     }
+    let blood_target = "../default/blood"
+    let dev_target = "../default/blood-dev"
+    let default_target = "toolchains/v$ver"
+    if prev_blood_target == .Some(blood_target.clone()) && has_dev == had_dev_link
+        && (!has_dev || prev_dev_target == .Some(dev_target.clone()))
+        && tc_readlink_at_opt(root_fd.borrow_dir(), "default") == .Some(default_target.clone()) {
+        return .Ok(())
+    }
     // Prepare relative shims before atomically swapping `default` as the single commit point.
-    tc_swap_symlink_at(bin_fd.borrow_dir(), "blood", "../default/blood", blood_link)?
+    tc_swap_symlink_at(bin_fd.borrow_dir(), "blood", blood_target, blood_link)?
     if has_dev {
-        if tc_swap_symlink_at(bin_fd.borrow_dir(), "blood-dev", "../default/blood-dev", dev_link) is Result.Err(msg) {
+        if tc_swap_symlink_at(bin_fd.borrow_dir(), "blood-dev", dev_target, dev_link) is Result.Err(msg) {
             tc_restore_or_unlink_symlink_at(bin_fd.borrow_dir(), "blood", had_blood_link, prev_blood_target)
             return Result.Err(msg)
         }
     }
-    if tc_swap_symlink_at(root_fd.borrow_dir(), "default", "toolchains/v$ver", default_link) is Result.Err(msg) {
+    if tc_swap_symlink_at(root_fd.borrow_dir(), "default", default_target, default_link) is Result.Err(msg) {
         if has_dev {
             tc_restore_or_unlink_symlink_at(bin_fd.borrow_dir(), "blood-dev", had_dev_link, prev_dev_target)
         }
@@ -2792,6 +2853,92 @@ pub fn toolchain_format_list(entries: Vec<ToolchainEntry>) -> str {
     out
 }
 
+priv fn tc_bootstrap_root(root: str, home: str, cwd: str) -> Result<str, str> {
+    if root == "" && home == "" { return .Err("HOME is unset; pass --root DIR") }
+    let path = if root == "" { join_root_rel(home, TOOLCHAIN_POSIX_ROOT_LEAF) } else { root.clone() }
+    let absolute = if path.starts_with("/") { path } else { join_root_rel(cwd, path) }
+    if absolute.contains("\n") { return .Err("toolchain root must not contain a newline") }
+    tc_normalize_root_path(absolute)
+}
+
+priv fn tc_bootstrap_path_hint(clean: str, home: str, path: str) -> str needs { std.os.Libc } {
+    let bin = tc_bin_dir_for(.Posix, clean)
+    let shadow = join_root_rel(home, ".local/bin/blood")
+    let out = ""
+    if home != "" && tc_is_regular_file_nofollow(shadow) {
+        out.push("Note: $shadow already exists and may shadow this install; remove it or put $bin first in PATH.\n")
+    }
+    for dir in path.split_views(":") {
+        if dir == bin || (dir.ends_with("/") && std.path.trim_dir_in(.Posix, dir.to_owned()) == bin) { return out }
+    }
+    out.push("\nAdd Blood to your PATH:\n  export PATH=${std.os.shell_quote(bin)}:\"$$PATH\"\n")
+    out
+}
+
+// install.sh isolates HOME, PATH and cwd. Use the caller's values only for
+// resolving the destination and reporting how to reach the installed binary.
+priv fn tc_bootstrap(args: Vec<str>) -> Result<str, str> needs { std.os.Libc } {
+    if args.len() != 9 { return .Err("invalid installer arguments") }
+    let ver = args[1]
+    let root = args[2]
+    let dir = args[3]
+    let mode = args[4]
+    let cwd = args[6]
+    let home = if args[5] == "" || args[5].starts_with("/") { args[5].clone() } else { join_root_rel(cwd, args[5]) }
+    let path = args[7]
+    if ver != blood.BLOOD_VERSION {
+        return .Err("expected blood $ver, got blood ${blood.BLOOD_VERSION}")
+    }
+    if mode != "install" && mode != "default" {
+        return .Err("expected install or default")
+    }
+    let clean = tc_bootstrap_root(root, home, cwd)?
+    let platform = toolchain_host_platform()?
+    let repo = toolchain_release_repo()?
+    let name = toolchain_archive_name(ver, platform)
+    let sums = tc_read_small_file_nofollow(join_root_rel(dir, "SHA256SUMS.txt"), TC_SHA256SUMS_MAX_BYTES)?
+    let expected = toolchain_parse_sha256sums(sums, name)?
+    tc_check_root_not_symlink(clean)?
+    if args[8] == "archive" {
+        let _ = toolchain_install_from_local(clean, ver, platform, join_root_rel(dir, name), sums, repo)?
+    } else if args[8] == "tar" {
+        // Only share the installer's private tar beside the running bootstrap.
+        let .Some(st) = tc_lstat_opt(dir) else { return .Err("missing installer directory") }
+        if !(st.kind is .Dir) || (st.mode & 63u16) != 0 || self_image_path() != .Some(join_root_rel(dir, "blood")) {
+            return .Err("expected a private installer directory containing the running compiler")
+        }
+        let tar_archive = join_root_rel(dir, "archive.tar")
+        if !tc_is_regular_file_nofollow(tar_archive) { return .Err("missing installer tar") }
+        if !tc_reuse_local(clean, ver, repo)? {
+            tc_ensure_real_dir(clean, "toolchain root")?
+            tc_ensure_real_dir(tc_toolchains_dir_for(host_path_style(), clean), "toolchain directory")?
+            tc_check_root_not_symlink(clean)?
+            let _ = tc_publish_archive(clean, ver, repo, TcVerifiedTar {
+                archive_name: name, expected: expected.clone(), tar_archive,
+            })?
+        }
+    } else { return .Err("invalid installer input") }
+    if mode == "default" {
+        toolchain_set_default_with(clean, ver, std.os.target(), expected, .Some(repo))?
+    } else {
+        if !tc_install_complete(clean, ver) { return .Err("incomplete toolchain $ver") }
+        tc_install_receipt_ok(clean, ver, expected, tc_install_check_sha256(clean, ver, expected, .Some(repo)))?
+    }
+    let bin = toolchain_bin_path(clean, ver)
+    let out = "installed toolchain $ver ($bin)\n"
+    if mode == "default" {
+        out.push("default toolchain set to $ver\n")
+        out.push(update_migrate_hint_for(std.os.target(), ver, .None, true))
+    }
+    out.push(update_release_docs_lines(clean, ver, host_path_style()))
+    if mode == "default" {
+        out.push(tc_bootstrap_path_hint(clean, home, path))
+    } else {
+        out.push("\nRun this toolchain directly:\n  BLOOD_TOOLCHAIN=local ${std.os.shell_quote(bin)}\n")
+    }
+    .Ok(out)
+}
+
 /// Execute `blood toolchain <subcommand> [args...]` (`StorePolicy.NoStore`).
 /// Returns `(output, exit_code)`.
 pub fn toolchain_exec(args: Vec<str>) -> (str, u8) needs { std.os.Libc } {
@@ -2799,6 +2946,12 @@ pub fn toolchain_exec(args: Vec<str>) -> (str, u8) needs { std.os.Libc } {
         return ("usage: blood toolchain install <ver> | list | default <ver> | use <ver>\n", 2u8)
     }
     let sub = args[0u64]
+    if sub == "bootstrap" {
+        return match tc_bootstrap(args) {
+            .Ok(out) => (out, 0u8)
+            .Err(msg) => ("blood: $msg\n", 2u8)
+        }
+    }
     let tc_root = toolchain_root_dir()
     if sub == "list" {
         if args.len() != 1u64 {

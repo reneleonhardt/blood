@@ -83,6 +83,8 @@ priv enum ToolchainDispatchPlan {
     Fail { message: str }
 }
 
+priv const TOOLCHAIN_POSIX_ROOT_LEAF: str = ".blood"
+
 /// Validate a platform home directory for `flavor` and append the toolchain root leaf. Returns
 /// `""` when `raw` is empty, padded, relative, holds NUL or dot segments, or uses a Windows
 /// device or verbatim prefix.
@@ -90,7 +92,7 @@ priv fn toolchain_root_dir_for(flavor: std.path.PathFlavor, raw: str) -> str {
     let .Some(clean) = blood.host.cache_override_dir(flavor, raw) else { return "" }
     let leaf = match flavor {
         .Windows => "Blood"
-        .Posix => ".blood"
+        .Posix => TOOLCHAIN_POSIX_ROOT_LEAF
     }
     std.path.join_in(flavor, clean, leaf)
 }

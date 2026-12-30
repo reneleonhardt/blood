@@ -957,7 +957,7 @@ priv fn update_handle_body(
         Result.Ok(_) => {}
         Result.Err(msg) => return ("blood: $msg\n", 2u8),
     }
-    if toolchain_set_default(clean_root, info.version) is .Err(msg) { return ("blood: $msg\n", 2) }
+    if toolchain_set_default_with(clean_root, info.version, os, info.sha256) is .Err(msg) { return ("blood: $msg\n", 2) }
     if etag is .Some(et) { update_write_cached_etag(clean_root, info.version, base_url, et) }
     let skipped = update_skipped_notes_line(current_ver, info.version, repo)
     let out = "blood $current_ver -> ${info.version}\nNotes: $notes\n$skipped"

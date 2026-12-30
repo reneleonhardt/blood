@@ -345,6 +345,8 @@ test "toolchain_install_policy honors install mode, BLOOD_TOOLCHAIN_AUTO, and BL
         assert toolchain_exec([]).1 == 2u8
         assert toolchain_exec(["bogus"]).1 == 2u8
         assert toolchain_exec(["install"]).1 == 2u8
+        assert toolchain_exec(["bootstrap"]).1 == 2u8
+        assert toolchain_exec(["bootstrap", "wrong", "/", "/", "install", "", "/", "", "archive"]).0.contains("expected blood")
         assert toolchain_exec(["list", "extra"]).1 == 2u8
         assert toolchain_exec(["default"]).1 == 2u8
         assert toolchain_exec(["use"]).1 == 2u8
@@ -413,6 +415,42 @@ test "toolchain_install_from_local, toolchain_set_default, toolchain_list, and t
         let sha = tcm_sha256_file_hex(archive_path)?
         let sums = "$sha  $archive_name\n"
 
+        if toolchain_host_platform() is .Ok(platform) {
+            let ver = blood.BLOOD_VERSION
+            let name = toolchain_archive_name(ver, platform)
+            let home = "$root/bootstrap home"
+            let clean = "$home/.blood"
+            assert tc_bootstrap_root("", "", root) is .Err { .. }
+            assert tc_bootstrap_root("bad\nroot", home, root) is .Err { .. }
+            assert tc_bootstrap_root("custom root", "", root) == .Ok("$root/custom root")
+            assert tc_bootstrap_path_hint(clean, home, "/bin:$clean/bin:/usr/bin") == ""
+            assert tc_bootstrap_path_hint(clean, home, ":$clean/bin///:/bin") == ""
+            assert tc_bootstrap_path_hint(clean, home, "$clean/bin-extra/").contains("export PATH=")
+            assert tc_run_ok(["cp", archive_path.clone(), "$root/$name"])
+            tcm_write("$root/SHA256SUMS.txt", "$sha  $name\n")?
+            assert toolchain_exec(["bootstrap", ver.clone(), "", root.clone(), "install", home.clone(), "/", "", "tar"]).1 == 2u8
+            let (msg, code) = toolchain_exec(["bootstrap", ver.clone(), "", root.clone(), "install", home.clone(), "/", "", "archive"])
+            assert code == 0u8 && !msg.contains("PATH") && msg.contains("Run this toolchain directly:")
+            assert msg.ends_with("  BLOOD_TOOLCHAIN=local '$clean/toolchains/v$ver/blood'\n")
+            assert !tc_is_symlink("$clean/default")
+            let dir = "$clean/toolchains/v$ver"
+            provide { std.sys.SystemFs } { std.sys.Fs.remove("$dir/.archive-sha256")? }
+            let activate: Vec<str> = ["bootstrap", ver.clone(), clean.clone(), root.clone(), "default", "", "/", "", "archive"]
+            assert toolchain_exec(activate).0.contains("missing archive receipt")
+            tcm_write("$dir/.archive-sha256", "partial")?
+            assert toolchain_exec(activate).0.contains("does not match verified")
+            assert !tc_is_symlink("$clean/default")
+            // Missing provenance forces a fresh verified publication.
+            provide { std.sys.SystemFs } { std.sys.Fs.remove("$dir/.source-repo")? }
+            provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$home/.local/bin")? }
+            tcm_write("$home/.local/bin/blood", "existing")?
+            let (out, status) = toolchain_exec(["bootstrap", ver.clone(), ".blood", root.clone(), "default", home.clone(), home, "", "archive"])
+            assert status == 0u8 && out.contains("may shadow") && out.contains("export PATH='$clean/bin':\"$$PATH\"")
+            assert tc_is_symlink("$clean/bin/blood-dev")
+            tcm_write("$root/SHA256SUMS.txt", "0000000000000000000000000000000000000000000000000000000000000000  $name\n")?
+            assert toolchain_exec(activate).0.contains("does not match verified")
+        }
+
         // Tampered checksum fails closed before extracting anything.
         let bad_sums = "0000000000000000000000000000000000000000000000000000000000000000  $archive_name\n"
         assert toolchain_install_from_local(tc_root, "0.0.99", "linux-x86_64", archive_path, bad_sums, "") is Result.Err { .. }
@@ -435,6 +473,31 @@ test "toolchain_install_from_local, toolchain_set_default, toolchain_list, and t
 
         // Second call is idempotent even with empty sums (short-circuits on already installed).
         assert toolchain_install_from_local(tc_root, "0.0.99", "linux-x86_64", archive_path, "", "") == Result.Ok(installed)
+        assert toolchain_install_from_local(tc_root, "0.0.99", "linux-x86_64", archive_path, "", "example-org/mirror") is .Ok(_)
+        assert toolchain_install_from_local(tc_root, "0.0.99", "linux-x86_64", archive_path, bad_sums, "org/new") is .Err { .. }
+        // A replacement that cannot lock activation must leave the previous version intact.
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("$tc_root/.default.lock")? }
+        assert toolchain_install_from_local(tc_root, "0.0.99", "linux-x86_64", archive_path, sums, "org/new") is .Err { .. }
+        assert tcm_read("$installed_dir/.source-repo")? == "example-org/mirror\n"
+        assert tc_bin_executable("$installed_dir/blood")
+        provide { std.sys.SystemFs } { std.sys.Fs.remove_tree("$tc_root/.default.lock")? }
+        // Even a checksummed replacement must contain a nonempty compiler.
+        tcm_write("$src_dir/blood", "")?
+        let empty = "$root/empty.tar.gz"
+        assert tc_run_ok(["tar", "-czf", empty.clone(), "-C", src_dir.clone(), "blood", "std-store"])
+        let empty_sha = tcm_sha256_file_hex(empty)?
+        assert toolchain_install_from_local(tc_root, "0.0.99", "linux-x86_64", empty, "$empty_sha  $archive_name\n", "org/new") is .Err { .. }
+        assert tcm_read("$installed_dir/blood")? == "#!/bin/sh\necho blood-fake\n"
+        assert tcm_read("$installed_dir/.source-repo")? == "example-org/mirror\n"
+        assert toolchain_install_from_local(tc_root, "0.0.99", "linux-x86_64", archive_path, sums, "org/new") is .Ok(_)
+        assert tcm_read("$installed_dir/.source-repo")? == "org/new\n"
+
+        // A competing publication won before activation, even though its digest matches.
+        assert tc_install_check_sha256(tc_root, "0.0.99", sha, .Some("org/new")) is .Match
+        assert tc_install_check_sha256(tc_root, "0.0.99", sha, .Some("example-org/mirror")) is .WrongSource
+        assert toolchain_set_default_with(tc_root, "0.0.99", std.os.target(), sha, .Some("example-org/mirror")) is .Err { .. }
+        assert toolchain_set_default_with(tc_root, "0.0.99", std.os.target(), "other") is .Err { .. }
+        assert tc_lstat_opt("$tc_root/default") is .None && tc_lstat_opt("$tc_root/bin") is .None
 
         // Set default swaps ~/.blood/default and ~/.blood/bin/blood symlinks.
         assert toolchain_set_default(tc_root, "0.0.100") is Result.Err { .. }
@@ -443,6 +506,9 @@ test "toolchain_install_from_local, toolchain_set_default, toolchain_list, and t
             assert std.sys.Fs.read_link("$tc_root/default")? == "toolchains/v0.0.99"
             assert std.sys.Fs.read_link("$tc_root/bin/blood")? == "../default/blood"
             assert std.sys.Fs.read_link("$tc_root/bin/blood-dev")? == "../default/blood-dev"
+            let before = std.sys.Fs.lstat("$tc_root/default")?
+            assert toolchain_set_default(tc_root, "0.0.99") is Result.Ok
+            assert std.sys.Fs.lstat("$tc_root/default")?.inode == before.inode
         }
 
         // Add an older complete version 0.0.9 and an incomplete 0.0.98 missing sysroot.k2;
@@ -2919,14 +2985,14 @@ exit 1
     }
 }
 
-test "tc_remove_bundled_entry strips bundled directory and read-only or write-only files so receipt writes succeed" {
+test "tc_stage_metadata discards bundled entries and writes private receipts" {
     if std.os.target() is .Windows || std.os.target() is .Wasm { return }
     provide { std.os.Libc } {
         let root = std.os.temp_dir(host_temp_dir(), "tc-bundled-entry")?
         defer tcm_rm_rf(root)
 
         let absent = "$root/absent"
-        assert tc_remove_bundled_entry(absent.clone()) is Result.Ok
+        assert tc_stage_metadata(absent, "") is Result.Ok
         assert tc_lstat_opt(absent) is Option.None
 
         let bundled_dir = "$root/bundled-dir"
@@ -2934,35 +3000,21 @@ test "tc_remove_bundled_entry strips bundled directory and read-only or write-on
         tcm_write("$bundled_dir/nested/entry", "bundled")?
         tcm_chmod("0400", "$bundled_dir/nested/entry")?
         tcm_chmod("0500", "$bundled_dir/nested")?
-        tcm_chmod("0500", bundled_dir.clone())?
-        assert tc_remove_bundled_entry(bundled_dir.clone()) is Result.Ok
+        tcm_chmod("0500", bundled_dir)?
+        assert tc_stage_metadata(bundled_dir, "") is Result.Ok
         assert tc_lstat_opt(bundled_dir) is Option.None
 
-        // Owner write-only (0200) bundled receipt is made owner-readable and writable by
-        // tc_remove_bundled_entry before removal, so the fresh receipt write succeeds.
-        let receipt_path = "$root/.archive-sha256"
-        tcm_write(receipt_path.clone(), "bundled\n")?
-        tcm_chmod("0200", receipt_path.clone())?
-        assert tc_lstat_opt(receipt_path.clone()) is Option.Some(_)
-        assert tc_remove_bundled_entry(receipt_path.clone()) is Result.Ok
-        assert tc_lstat_opt(receipt_path.clone()) is Option.None
-        provide { std.sys.SystemFs } {
-            std.sys.Fs.write(receipt_path.clone(), std.bytes.of_str("fresh\n"))?
+        let path = "$root/.archive-sha256"
+        for mode in ["0200", "0400", "0644"] {
+            tcm_write(path, "bundled\n")?
+            tcm_chmod(mode, path)?
+            assert tc_stage_metadata(path, "fresh") is .Ok
+            assert tcm_read(path)? == "fresh\n"
+            provide { std.sys.SystemFs } {
+                assert (std.sys.Fs.lstat(path)?.mode & 511u16) == 384u16
+            }
         }
-        assert tcm_read(receipt_path)? == "fresh\n"
-
-        // Owner read-only (0400) bundled receipt is made owner-writable before removal too,
-        // so the fresh receipt write never fails on the bundled read-only file.
-        let receipt_ro = "$root/.archive-sha256-ro"
-        tcm_write(receipt_ro.clone(), "bundled-ro\n")?
-        tcm_chmod("0400", receipt_ro.clone())?
-        assert tc_lstat_opt(receipt_ro.clone()) is Option.Some(_)
-        assert tc_remove_bundled_entry(receipt_ro.clone()) is Result.Ok
-        assert tc_lstat_opt(receipt_ro.clone()) is Option.None
-        provide { std.sys.SystemFs } {
-            std.sys.Fs.write(receipt_ro.clone(), std.bytes.of_str("fresh-ro\n"))?
-        }
-        assert tcm_read(receipt_ro)? == "fresh-ro\n"
+        assert tc_stage_metadata("$root/missing/receipt", "fresh") is .Err { .. }
     }
 }
 
@@ -3162,6 +3214,9 @@ test "toolchain_set_default rejects symlinked bin and lock and leaves no staging
             return
         }
         assert lock_err.contains("failed to open lock")
+        provide { std.sys.SystemFs } { std.sys.Fs.remove("$lock_root/.default.lock")? }
+        std.os.link(victim_lock, "$lock_root/.default.lock")?
+        assert toolchain_set_default(lock_root, "0.0.99") is .Err { .. }
         assert tcm_read(victim_lock)? == "keep-lock"
         provide { std.sys.SystemFs } {
             assert (try std.sys.Fs.lstat("$lock_root/default")).ok() is Option.None
