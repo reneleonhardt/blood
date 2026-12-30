@@ -577,6 +577,7 @@ jobs:
       !cancelled() && (
         (needs.scope.result == 'success' && (
           needs.scope.outputs.compiler == 'true' ||
+          needs.scope.outputs.install_test == 'true' ||
           needs.scope.outputs.workspace_pkg == 'true' ||
           needs.scope.outputs.pr_tests == 'true' ||
           needs.scope.outputs.ui_preview == 'true' ||
@@ -935,6 +936,9 @@ jobs:
           path: ${{ runner.temp }}/blood-pr
           if-no-files-found: error
           retention-days: 1
+      - name: Install and reinstall the Stage-1 compiler
+        if: needs.scope.outputs.install_test == 'true' || needs.scope.outputs.compiler == 'true'
+        run: nice -n 10 sh tools/install/install_sh_test.sh "$RUNNER_TEMP/blood-pr"
 
   # Downstream validation of the Stage-1 binary ($RUNNER_TEMP/blood-pr) against a fresh store.
   compiler-build:
@@ -2639,12 +2643,12 @@ jobs:
               fail=1
             fi
           done
-          if [ "$COMPILER" = "true" ] || [ "$WORKSPACE_PKG" = "true" ] || [ "$PR_TESTS" = "true" ] || [ "$UI_PREVIEW" = "true" ] || [ "$EVERYDAY_BENCH" = "true" ] || [ "$CLEAN_ROOM" = "true" ] || [ "$API_DIFF" = "true" ] || [ "$RATCHET_DIFF" = "true" ]; then
+          if [ "$COMPILER" = "true" ] || [ "$INSTALL_TEST" = "true" ] || [ "$WORKSPACE_PKG" = "true" ] || [ "$PR_TESTS" = "true" ] || [ "$UI_PREVIEW" = "true" ] || [ "$EVERYDAY_BENCH" = "true" ] || [ "$CLEAN_ROOM" = "true" ] || [ "$API_DIFF" = "true" ] || [ "$RATCHET_DIFF" = "true" ]; then
             if [ "$STAGE1_BUILD_RESULT" != "success" ]; then
               echo "::error::stage1-build must succeed when a Stage-1-backed job is in scope (got: $STAGE1_BUILD_RESULT)"
               fail=1
             fi
-          elif [ "$COMPILER" = "false" ] && [ "$WORKSPACE_PKG" = "false" ] && [ "$PR_TESTS" = "false" ] && [ "$UI_PREVIEW" = "false" ] && [ "$EVERYDAY_BENCH" = "false" ] && [ "$CLEAN_ROOM" = "false" ] && [ "$API_DIFF" = "false" ] && [ "$RATCHET_DIFF" = "false" ]; then
+          elif [ "$COMPILER" = "false" ] && [ "$INSTALL_TEST" = "false" ] && [ "$WORKSPACE_PKG" = "false" ] && [ "$PR_TESTS" = "false" ] && [ "$UI_PREVIEW" = "false" ] && [ "$EVERYDAY_BENCH" = "false" ] && [ "$CLEAN_ROOM" = "false" ] && [ "$API_DIFF" = "false" ] && [ "$RATCHET_DIFF" = "false" ]; then
             if [ "$STAGE1_BUILD_RESULT" != "success" ] && [ "$STAGE1_BUILD_RESULT" != "skipped" ]; then
               echo "::error::stage1-build must succeed or be skipped when out of scope (got: $STAGE1_BUILD_RESULT)"
               fail=1

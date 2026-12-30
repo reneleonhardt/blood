@@ -1,3 +1,9 @@
+// - The POSIX installer requires a compiler with the bootstrap handoff.
+//   Use v0.0.30's install.sh for earlier compilers. Use a trusted root
+//   without ".." components and omit optional paths instead of passing
+//   empty strings. Each run verifies release inputs and checks the archive
+//   receipt on reuse. For offline installs, supply --version, --archive
+//   and --checksums.
 // - Local toolchain installation requires a nonempty compiler and sysroot
 //   and honors the requested source repository. Replacing a version requires
 //   filesystem support for atomic exchange.
