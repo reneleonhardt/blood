@@ -170,7 +170,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ## Install
 
 **Installer** ([Releases](https://github.com/anomalyco/blood/releases)):
-- **macOS 15+ arm64 / Linux x86-64-v3 & arm64 (glibc 2.27+):** inspect/run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` (`sh install.sh`; `~/.blood`, SHA-256, atomic). `export PATH="$HOME/.blood/bin:$PATH" && blood --version`. Update: `blood update` (`--check`: 0 current, 1 available, 2 error); migrate: `blood rewrite --to X.Y.Z`.
+- **macOS 15+ arm64 / Linux x86-64-v3 & arm64 (glibc 2.27+):** inspect/run `https://blood-lang.org/install.sh` (`sh install.sh`; `~/.blood`, SHA-256, atomic). `export PATH="$HOME/.blood/bin:$PATH" && blood --version`. Update: `blood update` (`--check`: 0 current, 1 available, 2 error); migrate: `blood rewrite --to X.Y.Z`.
 - **Windows 10/11 x86-64-v3 (experimental `0.x`):** Clang 16+, `lld-link`, MSVC Build Tools, Windows SDK. Inspect/run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` (`powershell`/`pwsh -File install.ps1`; adds `$env:LOCALAPPDATA\Programs\Blood\bin` to `PATH`), reopen, `blood --version`; else `docs/windows-bootstrap.md`.
 
 **Manual (`~/.local/blood`):** keep `blood` + `std-store` together:

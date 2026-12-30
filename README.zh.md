@@ -37,7 +37,7 @@ Blood 是一门通用编程语言，可编译为原生代码和 WebAssembly。
 在终端中运行以下命令：
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &&
+curl -fsSLO https://blood-lang.org/install.sh &&
   sh install.sh
 export PATH="$HOME/.blood/bin:$PATH"
 

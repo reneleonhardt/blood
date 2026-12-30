@@ -21,3 +21,12 @@ Outputs `site/dist/assets/` and `site/dist/worker/` (matching `site/thermite.js`
 - `anime_seq/` — lazy `blood-anime-seq.wasm` (48 kHz stereo `HEMO ANIME OP` AudioWorklet synth, Run #2).
 - `builder/` — static site generator (`/` SSR, `/changelog.html` from `../releases`, `/404.html`).
 - `*.css`, `public/`, `vendor/landing-base/` — stylesheets, self-hosted fonts, audio, stickers, and `highlight.ts` (still read by `compiler/syntax/editor_drift_tests.blood`).
+
+## POSIX installer rollout
+
+The POSIX installer runs the archive's own `blood toolchain bootstrap`. Deploy the
+worker's v0.0.30 pin to `production` and verify `blood-lang.org/install.sh` **before**
+changing the installer on `dev`. Once a supporting release is public on all POSIX
+targets, point `INSTALL_SH_URL` and its worker test at that tag. Keep `setup-blood`
+pinned while it supports older compilers. For those compilers, use the
+[v0.0.30 installer](https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh).

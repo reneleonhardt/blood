@@ -37,7 +37,7 @@ Blood 是一門通用程式語言，可編譯為原生程式碼與 WebAssembly�
 在終端機中執行以下指令：
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &&
+curl -fsSLO https://blood-lang.org/install.sh &&
   sh install.sh
 export PATH="$HOME/.blood/bin:$PATH"
 

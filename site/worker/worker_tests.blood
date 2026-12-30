@@ -49,7 +49,7 @@ test "changelog trailing slash redirect" {
 test "install.sh proxies to raw GitHub install script" {
     let req = t_req("GET", "https://blood-lang.org/install.sh", "blood-lang.org", "/install.sh", "", "blood-lang.org", false)
     let enc = bl_worker.handle_start(req).encode()
-    assert enc.starts_with("PROXY GET https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh\n")
+    assert enc.starts_with("PROXY GET https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh\n")
     assert enc.contains("H:User-Agent:blood-lang.org\n")
     assert enc.contains("R:Content-Type:text/plain; charset=utf-8\n")
     assert enc.contains("R:Cache-Control:public, max-age=60\n")

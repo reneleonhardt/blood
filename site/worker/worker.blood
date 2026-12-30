@@ -7,7 +7,7 @@ const SEED_UPDATED_AT: str = "2026-12-28T06:52:00.000Z"
 const MAX_SAFE_STARS: u64 = 9007199254740991u64
 const MAX_SAFE_DIV10: u64 = 900719925474099u64
 const STARS_URL: str = "https://api.github.com/repos/anomalyco/blood"
-const INSTALL_SH_URL: str = "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh"
+const INSTALL_SH_URL: str = "https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh"
 const INSTALL_PS1_URL: str = "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1"
 const CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' https://cloudflareinsights.com; worker-src 'self' blob:; manifest-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
 
