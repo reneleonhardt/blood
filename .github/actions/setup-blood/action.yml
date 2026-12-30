@@ -1,7 +1,7 @@
 name: setup-blood
 description: >-
   Installs the pinned Blood compiler toolchain (reading `toolchain:` from root `workspace.blood`
-  or `package.blood` when `version` is omitted), caches the pinned toolchain (and, when
+  or `package.blood` when `version` is omitted), caches its release archive (and, when
   `cache-packages` is `'true'`, `~/.cache/blood/v1/pkgs`), and configures persistent `gh` git
   auth when `token` is supplied.
 inputs:
@@ -18,7 +18,7 @@ inputs:
     required: false
     default: ''
   cache:
-    description: "Whether to cache the installed toolchain (`'true'` or `'false'`)."
+    description: "Whether to cache the release archive (`'true'` or `'false'`)."
     required: false
     default: 'true'
   cache-packages:
@@ -167,21 +167,25 @@ runs:
         case "$platform" in
           "Darwin arm64") host="macos-arm64" ;;
           "Linux x86_64") host="linux-x86_64" ;;
+          "Linux aarch64") host="linux-arm64" ;;
           *)
-            echo "::error::setup-blood currently supports macOS arm64 and Linux x86_64 (got '$platform')"
+            echo "::error::setup-blood supports macOS arm64, Linux x86_64 and Linux arm64 (got '$platform')"
             exit 1
             ;;
         esac
         printf 'version=%s\n' "$ver" >> "$GITHUB_OUTPUT"
         printf 'host=%s\n' "$host" >> "$GITHUB_OUTPUT"
+        printf 'asset=blood-%s-%s.tar.gz\n' "$ver" "$host" >> "$GITHUB_OUTPUT"
         printf 'explicit=%s\n' "$explicit" >> "$GITHUB_OUTPUT"
 
-    - name: Cache Blood toolchain
+    - name: Restore Blood release archive
+      id: archive
       if: inputs.cache == 'true'
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
-        path: ~/.blood/toolchains/v${{ steps.resolve.outputs.version }}
-        key: blood-toolchain-v1-${{ steps.resolve.outputs.host }}-${{ inputs.repo }}-${{ steps.resolve.outputs.version }}
+        path: ~/.cache/blood/releases/${{ steps.resolve.outputs.asset }}
+        key: blood-release-v3-${{ inputs.repo }}-${{ steps.resolve.outputs.asset }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+        restore-keys: blood-release-v3-${{ inputs.repo }}-${{ steps.resolve.outputs.asset }}-
 
     - name: Cache Blood packages
       if: inputs.cache-packages == 'true' && hashFiles(format('{0}/**/package.lock', inputs.working-directory)) != ''
@@ -214,16 +218,61 @@ runs:
       env:
         BLOOD_VERSION: ${{ steps.resolve.outputs.version }}
         BLOOD_TOOLCHAIN_REPO: ${{ inputs.repo }}
+        ASSET: ${{ steps.resolve.outputs.asset }}
+        CACHE_ENABLED: ${{ inputs.cache }}
+        RESTORED: ${{ steps.archive.outputs.cache-matched-key }}
         EXPLICIT_VERSION: ${{ steps.resolve.outputs.explicit }}
         GH_TOKEN: ${{ inputs.token || env.GH_TOKEN }}
       run: |
         set -euo pipefail
-        installer="${GITHUB_ACTION_PATH}/../../../tools/install/install.sh"
-        if [ ! -f "$installer" ]; then
-          echo "::error::installer script not found at $installer"
-          exit 1
+        verify() {
+          local hash
+          [[ -f "$1" && ! -L "$1" ]] || return 1
+          if command -v sha256sum >/dev/null; then hash=$(sha256sum < "$1") || return 1
+          else hash=$(shasum -a 256 < "$1") || return 1; fi
+          [[ "${hash%% *}" == "$2" ]]
+        }
+        # Use the published installer while supporting compilers without toolchain bootstrap.
+        tmp=$(mktemp -d "$RUNNER_TEMP/blood-install.XXXXXX")
+        trap 'rm -rf "$tmp"' EXIT
+        installer="$tmp/install.sh"
+        curl -q --proto '=https' -fsSL --max-time 60 -o "$installer" \
+          https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh
+        verify "$installer" aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e ||
+          { echo "::error::SHA-256 mismatch for install.sh"; exit 1; }
+        # A cache hit supplies bytes only. Always verify against fresh release checksums.
+        download() {
+          curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 600 --max-filesize "$2" \
+            -o "$tmp/$1" "https://github.com/$BLOOD_TOOLCHAIN_REPO/releases/download/v$BLOOD_VERSION/$1" ||
+            gh release download "v$BLOOD_VERSION" -R "$BLOOD_TOOLCHAIN_REPO" -p "$1" --dir "$tmp" --clobber
+        }
+        download SHA256SUMS.txt 1048576
+        # The pinned installer can skip verification on an already provisioned runner.
+        expected=$(LC_ALL=C awk -v asset="$ASSET" '
+          { sub(/\r$/, ""); name = substr($0, 67); sub(/^\.\//, "", name) }
+          name == asset {
+            hash = tolower(substr($0, 1, 64))
+            if (substr($0, 65, 2) !~ /^ [ *]$/ || (found && hash != digest)) exit 1
+            digest = hash; found = 1
+          }
+          END { print digest }
+        ' "$tmp/SHA256SUMS.txt")
+        [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid checksum for $ASSET"; exit 1; }
+        cached="$HOME/.cache/blood/releases/$ASSET"
+        archive="$cached"
+        if [[ -z "$RESTORED" ]] || ! verify "$cached" "$expected"; then
+          if [[ -n "$RESTORED" ]]; then echo "::warning::Replacing invalid cached $ASSET"; fi
+          download "$ASSET" 536870912
+          archive="$tmp/$ASSET"
+          verify "$archive" "$expected" || { echo "::error::SHA-256 mismatch for $ASSET"; exit 1; }
         fi
-        sh "$installer" --root "$HOME/.blood" --version "$BLOOD_VERSION" --repo "$BLOOD_TOOLCHAIN_REPO"
+        sh "$installer" --root "$HOME/.blood" --version "$BLOOD_VERSION" --repo "$BLOOD_TOOLCHAIN_REPO" \
+          --archive "$archive" --checksums "$tmp/SHA256SUMS.txt"
+        if [[ "$CACHE_ENABLED" == true && "$archive" != "$cached" && ! -d "$cached" ]]; then
+          mkdir -p "${cached%/*}"
+          mv -f "$archive" "$cached"
+          echo "save=true" >> "$GITHUB_OUTPUT"
+        fi
         bin_dir="$HOME/.blood/bin"
         printf '%s\n' "$bin_dir" >> "$GITHUB_PATH"
         printf 'bin-dir=%s\n' "$bin_dir" >> "$GITHUB_OUTPUT"
@@ -232,3 +281,11 @@ runs:
           printf 'BLOOD_TOOLCHAIN=%s\n' "$BLOOD_VERSION" >> "$GITHUB_ENV"
         fi
         BLOOD_TOOLCHAIN="$BLOOD_VERSION" "$bin_dir/blood" --version
+
+    # Cache entries are immutable. Publish a verified replacement under a new key.
+    - name: Save Blood release archive
+      if: steps.install.outputs.save == 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ~/.cache/blood/releases/${{ steps.resolve.outputs.asset }}
+        key: ${{ steps.archive.outputs.cache-primary-key }}
