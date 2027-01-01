@@ -14,6 +14,31 @@
   <a href="README.zht.md">繁體中文</a>
 </p>
 
+## Install this fork
+
+This fork adds [POSIX installer patches](https://github.com/reneleonhardt/blood/compare/dev...refactor/posix-installer) to [upstream Blood](https://github.com/anomalyco/blood). The shell verifies the archive and decompresses it once with gzip. Blood's toolchain manager handles installation, replacement and activation. The `setup-blood` action verifies cached archives, recovers from corruption and supports Linux ARM64.
+
+The [Get started](#get-started) installer downloads upstream Blood. Its v0.0.30 compiler can build this fork but lacks the new bootstrap command. On macOS or Linux, start with Blood 0.0.30 and Clang on your PATH. These commands install the fork in a new `~/.blood-fork` directory and select it for this shell.
+
+```sh
+(
+  set -e
+  git clone --branch fork/main https://github.com/reneleonhardt/blood.git blood-fork
+  cd blood-fork
+  prefix="$HOME/.blood-fork"
+  mkdir "$prefix"
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  tools/stage-bootstrap-ws.sh "$work/ws"
+  cd "$work/ws"
+  export BLOOD_STD_STORE=0 BLOOD_DB="$work/db"
+  blood build --release blood.drive.main -o "$prefix/blood"
+  "$prefix/blood" build --std-store "$prefix/std-store"
+)
+export PATH="$HOME/.blood-fork:$PATH"
+blood --version
+```
+
 https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 
 > [!WARNING]
